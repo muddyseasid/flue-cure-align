@@ -86,6 +86,7 @@ class CureParityProbeService:
             grad_acc = self._damper.accumulate_reduction(grad_acc, red, rule)
         merged_red = self._reducer.merge_many(reduction_states, rule_version=rule.rule_version)
         summaries = self._reducer.summarize_zones(merged_red)
+        rack_summaries = self._reducer.summarize_racks(merged_red)
         drift_report = self._drift.evaluate_state(merged_red, rule)
         step_out = self._damper.apply_step(self._damper.initial_state(rule.rule_version), grad_acc, drift_report)
         return ModeExecutionSnapshot(
@@ -96,6 +97,8 @@ class CureParityProbeService:
             zone_dry_std={z: final_stats[z]["dry_bulb"].std for z in VALID_ZONES},
             shard_weights=dict(drift_report.shard_weights),
             damper_triplet=(step_out.new_state.intake_damper_pct, step_out.new_state.exhaust_damper_pct, step_out.new_state.fan_hz_offset),
+            rack_digest=merged_red.rack_canonical_digest,
+            rack_mean_loss={k: v.mean_loss_rate for k, v in rack_summaries.items()},
         )
 
     @staticmethod
@@ -110,6 +113,8 @@ class CureParityProbeService:
         for sid in set(ref.shard_weights) | set(cand.shard_weights):
             deltas.append(abs(ref.shard_weights.get(sid, 0.0) - cand.shard_weights.get(sid, 0.0)))
         deltas.extend(abs(a - b) for a, b in zip(ref.damper_triplet, cand.damper_triplet))
+        for key in set(ref.rack_mean_loss) | set(cand.rack_mean_loss):
+            deltas.append(abs(ref.rack_mean_loss.get(key, 0.0) - cand.rack_mean_loss.get(key, 0.0)))
         return max(deltas) if deltas else 0.0
 
     def run_parity_matrix(
@@ -142,12 +147,17 @@ class CureParityProbeService:
         ref = snaps["full"]
         mode_deltas = {name: self._compare_snapshots(ref, snap) for name, snap in snaps.items()}
         mode_digests = {name: snap.canonical_digest for name, snap in snaps.items()}
+        mode_rack_digests = {name: snap.rack_digest for name, snap in snaps.items()}
         max_delta = max(mode_deltas.values()) if mode_deltas else 0.0
         digests_match = all(d == ref.canonical_digest for d in mode_digests.values())
+        rack_digests_match = all(d == ref.rack_digest for d in mode_rack_digests.values())
         return ParityMatrixReport(
             reference_mode="full", reference_digest=ref.canonical_digest, max_abs_delta=max_delta,
-            tolerance=tolerance, all_digests_match=digests_match, passed=(max_delta <= tolerance and digests_match),
+            tolerance=tolerance, all_digests_match=digests_match,
+            passed=(max_delta <= tolerance and digests_match and rack_digests_match),
             mode_deltas=mode_deltas, mode_digests=mode_digests,
+            all_rack_digests_match=rack_digests_match,
+            reference_rack_digest=ref.rack_digest, mode_rack_digests=mode_rack_digests,
         )
 
     def run_fault_replay(self, base_ts: int = 1700000000) -> FaultReplayReport:
@@ -196,14 +206,91 @@ class CureParityProbeService:
                 cross_blocked and ckpt_back.rule.rule_version == 1 and ckpt_back.damper_state.step_index == 0
                 and all(acc.active_count == 0 for acc in ckpt_back.reduction_state.zone_accumulators.values())
             )
+            archive_ok, recent_retract_ok, retention_ok = self._run_archive_restart_probe(base_ts)
             return FaultReplayReport(
                 idempotent_replay_ok=idempotent_ok, retraction_exact_recovery_ok=retraction_ok,
                 optimistic_lock_rejected_ok=lock_rejected_ok, version_rollback_isolated_ok=rollback_isolated,
-                passed=all((idempotent_ok, retraction_ok, lock_rejected_ok, rollback_isolated)),
+                passed=all((idempotent_ok, retraction_ok, lock_rejected_ok, rollback_isolated,
+                            archive_ok, recent_retract_ok, retention_ok)),
                 details={"initial_digest": r1.checkpoint_digest, "post_retraction_digest": ret_receipt.new_digest, "post_rollback_rule_version": str(ckpt_back.rule.rule_version)},
+                archive_restart_ok=archive_ok, recent_retraction_after_restart_ok=recent_retract_ok,
+                retention_equivalence_ok=retention_ok,
             )
         finally:
             store.close()
+
+    def _run_archive_restart_probe(self, base_ts: int) -> tuple[bool, bool, bool]:
+        """Verify file-backed restart durability, recent retraction, and retention equivalence."""
+        import os
+        import tempfile
+
+        policy = IntakePolicy(watermark_ts=base_ts)
+        rule = default_curing_rule(1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "archive-restart.db")
+            first = CuringCheckpointWalStore(db_path)
+            try:
+                samples = generate_synthetic_curing_samples(15, seed=211, base_ts=base_ts)
+                late = [
+                    RackSample(f"late-{i}", f"rack-late-{i}", VALID_ZONES[i % 3], "shard-recent",
+                               base_ts - 60, 44.0 + i * 0.2, 38.1, 61.0, 63.0)
+                    for i in range(5)
+                ]
+                intake = self._intake.ingest_batch(samples + late, policy)
+                red = self._reducer.reduce_records(
+                    self._scaler.transform_records(intake.records).records, rule.rule_version
+                )
+                ckpt = first.load_active_checkpoint()
+                first.commit_batch_checkpoint(
+                    "archive-b1", ckpt.lock_version, base_ts, red, ckpt.damper_state,
+                    intake.summary.active_count, intake.summary.masked_count, (),
+                )
+                pre_digest = first.load_active_checkpoint().canonical_digest
+                pre_rack_digest = first.load_active_checkpoint().reduction_state.rack_canonical_digest
+            finally:
+                first.close()
+
+            second = CuringCheckpointWalStore(db_path)
+            try:
+                restored = second.load_active_checkpoint()
+                archive_ok = (
+                    restored.canonical_digest == pre_digest
+                    and restored.reduction_state.rack_canonical_digest == pre_rack_digest
+                )
+                retracted = self._reducer.retract_shard(restored.reduction_state, "shard-recent")
+                receipt = second.record_shard_retraction(
+                    "shard-recent", restored.lock_version, retracted, restored.damper_state, ()
+                )
+                remaining = second.load_active_checkpoint()
+                recent_retract_ok = (
+                    "shard-recent" not in {sid for (sid, _z) in remaining.reduction_state.shard_contributions}
+                    and not any(k[2] == "shard-recent" for k in remaining.reduction_state.rack_contributions)
+                    and receipt.new_digest == remaining.canonical_digest
+                )
+                retention_ok = self._check_retention_equivalence(remaining, base_ts)
+            finally:
+                second.close()
+        return archive_ok, recent_retract_ok, retention_ok
+
+    def _check_retention_equivalence(self, ckpt, base_ts: int) -> bool:
+        """Compacted retention must preserve zone and rack totals byte-for-byte."""
+        from flue_cure_align.flue_zone_reduce.contracts import RetentionPolicy
+
+        state = ckpt.reduction_state
+        tight = RetentionPolicy(
+            enabled=True, full_retention_max_cells=2, recent_lookback_s=3600, min_retained_shards=1
+        )
+        compacted, decision = self._reducer.adjudicate_retention(state, base_ts, tight)
+        before = self._reducer.summarize_racks(state)
+        after = self._reducer.summarize_racks(compacted)
+        totals_match = all(
+            before[k].active_count == after[k].active_count
+            and before[k].total_loss_rate == after[k].total_loss_rate
+            for k in before
+        )
+        zone_match = compacted.canonical_digest == state.canonical_digest
+        decision_ok = decision.proof_digest != "" and decision.zone_digest_before == decision.zone_digest_after
+        return bool(totals_match and zone_match and decision_ok)
 
     def run_streaming_benchmark(self, total_items: int = 800, batches: int = 10, base_ts: int = 1700000000) -> StreamingBenchmarkReport:
         """Measure streaming throughput, P95 latency, and tracemalloc O(N) peak memory."""
@@ -226,6 +313,7 @@ class CureParityProbeService:
                 merged_red = self._reducer.merge_states(merged_red, red)
             latencies_ms.append((time.perf_counter() - t0) * 1000.0)
         self._drift.evaluate_state(merged_red, rule)
+        self._reducer.summarize_racks(merged_red)
         elapsed_ms = max(0.001, (time.perf_counter() - start_total) * 1000.0)
         _cur, peak_bytes = tracemalloc.get_traced_memory()
         if not was_tracing:

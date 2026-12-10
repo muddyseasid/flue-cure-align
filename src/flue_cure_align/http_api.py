@@ -12,7 +12,10 @@ from flue_cure_align.curing_ckpt_wal import (
     OptimisticLockConflictError,
     RuleNotFoundError,
 )
-from flue_cure_align.flue_zone_reduce import RuleVersionMismatchError
+from flue_cure_align.flue_zone_reduce import (
+    RuleVersionMismatchError,
+    ShardRetractionUnavailableError,
+)
 from flue_cure_align.pipeline import FlueCurePipeline
 from flue_cure_align.scald_drift_gate import CuringCurveRule
 
@@ -134,12 +137,16 @@ class CuringApiRouter:
                 "message": f"Unknown route {upper_method} {path}",
             }
 
-        except (KeyError, ValueError, json.JSONDecodeError) as exc:
-            return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "message": str(exc)}
         except RuleNotFoundError as exc:
             return HTTPStatus.NOT_FOUND, {"error": "rule_not_found", "message": str(exc)}
-        except (OptimisticLockConflictError, RuleVersionMismatchError) as exc:
+        except ShardRetractionUnavailableError as exc:
+            return HTTPStatus.CONFLICT, {"error": "retraction_unavailable", "message": str(exc)}
+        except OptimisticLockConflictError as exc:
             return HTTPStatus.CONFLICT, {"error": "version_conflict", "message": str(exc)}
+        except RuleVersionMismatchError as exc:
+            return HTTPStatus.CONFLICT, {"error": "version_conflict", "message": str(exc)}
+        except (KeyError, ValueError, json.JSONDecodeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "message": str(exc)}
 
     @staticmethod
     def _decode_json_object(body_bytes: bytes) -> Dict[str, Any]:

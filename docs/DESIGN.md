@@ -58,6 +58,12 @@ Cross-module imports exclusively reference public `contracts.py`, `service.py`, 
 - Integer addition is strictly commutative and associative, guaranteeing bit-identical zone totals and SHA-256 canonical digests across single, micro-batch, full-batch, shuffled, and sharded reductions.
 - Retracting a late or corrupted shard subtracts its exact integer contribution from the zone accumulators, restoring the exact pre-shard digest with zero floating-point residual.
 
+#### 3.3.1 Per-Rack Partition Summaries & Retention Adjudication
+- Every active record also feeds a per-rack cell keyed `(rack_id, zone, shard_id)`. A separate `rack_canonical_digest` hashes the full cell layout, so whole-batch and per-rack-partition reduction are byte-identical and are cross-checked by the parity probe.
+- `summarize_racks` emits per-rack dehydration metrics keyed by `rack_id` (disambiguated as `zone/rack_id` only when an identifier is reused across zones), so adjacent racks and shared identifiers cannot bleed into one another. Masked, padding, faulty-probe, and future-fenced records contribute exactly zero cells; empty racks never appear.
+- `adjudicate_retention` resolves the storage-vs-recall trade-off: while live cells stay within `RetentionPolicy.full_retention_max_cells` and shards are within `recent_lookback_s` (always keeping `min_retained_shards` most recent), full per-shard detail is preserved. Beyond that, older cells fold into per-rack `RackFixedAccumulator`s. Zone sums, per-rack totals, and their digests remain byte-for-byte identical; only per-shard retractability is dropped.
+- Each adjudication returns a `RetentionDecision` with before/after zone and rack digests and a `proof_digest`; compacted decisions are persisted to `retention_log` as receipts. Retracting a shard compacted outside the window raises `ShardRetractionUnavailableError`, surfaced by HTTP as `409 retraction_unavailable`, while recent shards remain retractable across restarts.
+
 ### 3.4 Overflow-Safe Drift Trust Weighting (`scald_drift_gate`)
 - Each shard is scored against the active `CuringCurveRule` for scald risk (excessive dry/wet bulb temperature) and green-lock risk (insufficient temperature and dehydration rate).
 - Trust weights shift active shard affinities by `max(affinity)` and clamp exponent arguments to `[-700.0, 0.0]` before exponentiation, preventing overflow on extreme positive magnitudes and zero-division on extreme negative magnitudes.
@@ -70,10 +76,12 @@ Cross-module imports exclusively reference public `contracts.py`, `service.py`, 
 ### 3.6 SQLite WAL Checkpointing & Version Propagation (`curing_ckpt_wal`)
 - File-backed stores enable `PRAGMA journal_mode=WAL` and wrap writes in explicit `BEGIN IMMEDIATE` transactions.
 - `commit_batch_checkpoint` validates `expected_lock_version` (optimistic locking), deduplicates repeated `batch_key` submissions idempotently, and persists exact integer strings so checkpoints round-trip without precision loss.
+- `zone_checkpoints.reduction_state_json` persists all three tiers — zone totals, per-shard contributions, and per-rack cells/compacted accumulators — so a file-backed restart reloads identical zone, rack, and shard digests and recent-shard retraction stays available.
 - `rollback_to_rule_version` switches the active `barn_rules` entry, bumps `lock_version`, archives prior checkpoints, and initializes clean accumulators for downstream modules.
+- `retention_log` records each compacted retention adjudication with its before/after digests and `proof_digest`, giving an auditable record of which shards were archived and which retraction lookback was truncated.
 
 ## 4. Phase-2 Evolution Hooks
 
 1. **Dynamic Mixed Micro-Batch Packing Alignment**: Extend `BarnRackIntakeService.iter_streaming_chunks` and `LeafMoistureScaleService` to unpack ragged variable-length rack frames with per-slot bitmasks while keeping `CureParityProbeService` parity invariant.
 2. **Canary Dual-Version Shadow Rollback Isolation**: Add a shadow `rule_version` lane in `CuringCheckpointWalStore` and `FlueCurePipeline` that mirrors incoming batches into an isolated non-actuating checkpoint table to evaluate candidate curing curves before promotion.
-3. **Adaptive Outlier Shard Downweighting with Incremental Snapshots**: Extend `ScaldDriftGateService` with exponentially decayed shard reputation stored in `zone_checkpoints` alongside periodic compacted WAL snapshots for long-running multi-day curing cycles.
+3. **Adaptive Outlier Shard Downweighting with Incremental Snapshots**: Extend `ScaldDriftGateService` with exponentially decayed shard reputation stored in `zone_checkpoints` alongside periodic compacted WAL snapshots for long-running multi-day curing cycles. The retention boundary itself (per-rack compaction with proof receipts) is implemented in `FlueZoneReduceService.adjudicate_retention`; reputation decay can reuse the same `RetentionDecision` envelope.

@@ -20,12 +20,19 @@ from flue_cure_align.curing_ckpt_wal.contracts import (
 )
 from flue_cure_align.damper_grad_step.contracts import DamperControlState
 from flue_cure_align.flue_zone_reduce.contracts import (
+    RackFixedAccumulator,
+    RackZoneContribution,
+    RetentionDecision,
     RuleVersionMismatchError,
     ShardZoneContribution,
     ZoneFixedAccumulator,
     ZoneReductionState,
 )
-from flue_cure_align.flue_zone_reduce.service import compute_state_digest, empty_reduction_state
+from flue_cure_align.flue_zone_reduce.service import (
+    compute_rack_totals_digest,
+    compute_state_digest,
+    empty_reduction_state,
+)
 from flue_cure_align.scald_drift_gate.contracts import CuringCurveRule
 
 _SCHEMA_SQL = (
@@ -47,6 +54,16 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS retraction_log ("
     "retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, shard_id TEXT NOT NULL, rule_version INTEGER NOT NULL, "
     "prev_digest TEXT NOT NULL, new_digest TEXT NOT NULL, reason TEXT NOT NULL, retracted_ts INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS retention_log ("
+    "decision_id INTEGER PRIMARY KEY AUTOINCREMENT, rule_version INTEGER NOT NULL, watermark_ts INTEGER NOT NULL, "
+    "mode TEXT NOT NULL, cells_before INTEGER NOT NULL, cells_after INTEGER NOT NULL, "
+    "shards_retained_json TEXT NOT NULL, shards_compacted_json TEXT NOT NULL, "
+    "compacted_shards_total_json TEXT NOT NULL DEFAULT '[]', "
+    "zone_digest_before TEXT NOT NULL, zone_digest_after TEXT NOT NULL, "
+    "rack_digest_before TEXT NOT NULL, rack_digest_after TEXT NOT NULL, "
+    "rack_totals_digest TEXT NOT NULL DEFAULT '', "
+    "reason TEXT NOT NULL, "
+    "proof_digest TEXT NOT NULL, recorded_ts INTEGER NOT NULL)",
 )
 
 
@@ -60,19 +77,37 @@ def default_curing_rule(rule_version: int = 1) -> CuringCurveRule:
     )
 
 
-def _acc_to_dict(acc: ZoneFixedAccumulator | ShardZoneContribution) -> dict:
-    return {
+def _acc_to_dict(acc: ZoneFixedAccumulator | ShardZoneContribution | RackZoneContribution) -> dict:
+    payload = {
         "n": acc.active_count, "loss": str(acc.sum_loss_rate_q),
         "dry": str(acc.sum_dry_bulb_q), "wet": str(acc.sum_wet_bulb_q),
         "dep": str(acc.sum_depression_q), "moist": str(acc.sum_moisture_q),
     }
+    if isinstance(acc, (ShardZoneContribution, RackZoneContribution)):
+        payload["mts"] = acc.max_event_ts
+    return payload
 
 
 def _serialize_reduction(state: ZoneReductionState) -> str:
     payload = {
         "rv": state.rule_version, "retracted": list(state.retracted_shards),
+        "compacted_shards": list(state.compacted_shards),
         "zones": {z: _acc_to_dict(state.zone_accumulators[z]) for z in VALID_ZONES},
-        "shards": [{"sid": c.shard_id, "z": c.zone, **_acc_to_dict(c)} for (_, _), c in sorted(state.shard_contributions.items())],
+        "shards": [
+            {"sid": c.shard_id, "z": c.zone, **_acc_to_dict(c)}
+            for (_, _), c in sorted(state.shard_contributions.items())
+        ],
+        "racks": [
+            {"sid": c.shard_id, "rid": c.rack_id, "z": c.zone, **_acc_to_dict(c)}
+            for _, c in sorted(state.rack_contributions.items())
+        ],
+        "folded": [
+            {
+                "rid": acc.rack_id, "z": acc.zone, **_acc_to_dict(acc),
+                "shards": str(acc.compacted_shard_count),
+            }
+            for _, acc in sorted(state.compacted_rack_accumulators.items())
+        ],
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
@@ -94,11 +129,42 @@ def _deserialize_reduction(raw_json: str) -> ZoneReductionState:
             shard_id=str(s["sid"]), zone=str(s["z"]), rule_version=rv, active_count=int(s["n"]),
             sum_loss_rate_q=int(s["loss"]), sum_dry_bulb_q=int(s["dry"]), sum_wet_bulb_q=int(s["wet"]),
             sum_depression_q=int(s["dep"]), sum_moisture_q=int(s["moist"]),
+            max_event_ts=int(s.get("mts", 0)),
         )
         shards[(c.shard_id, c.zone)] = c
-    return ZoneReductionState(
+    racks: Dict[Tuple[str, str, str], RackZoneContribution] = {}
+    for r in data.get("racks", []):
+        c = RackZoneContribution(
+            shard_id=str(r["sid"]), rack_id=str(r["rid"]), zone=str(r["z"]), rule_version=rv,
+            active_count=int(r["n"]), sum_loss_rate_q=int(r["loss"]), sum_dry_bulb_q=int(r["dry"]),
+            sum_wet_bulb_q=int(r["wet"]), sum_depression_q=int(r["dep"]),
+            sum_moisture_q=int(r["moist"]), max_event_ts=int(r.get("mts", 0)),
+        )
+        racks[(c.rack_id, c.zone, c.shard_id)] = c
+    folded: Dict[Tuple[str, str], RackFixedAccumulator] = {}
+    for f in data.get("folded", []):
+        acc = RackFixedAccumulator(
+            rack_id=str(f["rid"]), zone=str(f["z"]), rule_version=rv,
+            active_count=int(f["n"]), sum_loss_rate_q=int(f["loss"]), sum_dry_bulb_q=int(f["dry"]),
+            sum_wet_bulb_q=int(f["wet"]), sum_depression_q=int(f["dep"]),
+            sum_moisture_q=int(f["moist"]), compacted_shard_count=int(f.get("shards", 0)),
+            max_event_ts=int(f.get("mts", 0)),
+        )
+        folded[(acc.rack_id, acc.zone)] = acc
+    state = ZoneReductionState(
         rule_version=rv, zone_accumulators=zones, shard_contributions=shards,
         retracted_shards=tuple(data.get("retracted", [])), canonical_digest=compute_state_digest(rv, zones),
+        rack_contributions=racks, compacted_rack_accumulators=folded,
+        compacted_shards=tuple(data.get("compacted_shards", [])),
+    )
+    return ZoneReductionState(
+        rule_version=state.rule_version, zone_accumulators=state.zone_accumulators,
+        shard_contributions=state.shard_contributions, retracted_shards=state.retracted_shards,
+        canonical_digest=state.canonical_digest,
+        rack_contributions=state.rack_contributions,
+        compacted_rack_accumulators=state.compacted_rack_accumulators,
+        compacted_shards=state.compacted_shards,
+        rack_canonical_digest=compute_rack_totals_digest(state),
     )
 
 
@@ -188,6 +254,26 @@ class CuringCheckpointWalStore:
         )
 
     @staticmethod
+    def _insert_retention(cur: sqlite3.Cursor, decision: RetentionDecision) -> None:
+        cur.execute(
+            "INSERT INTO retention_log (rule_version, watermark_ts, mode, cells_before, cells_after, "
+            "shards_retained_json, shards_compacted_json, compacted_shards_total_json, "
+            "zone_digest_before, zone_digest_after, "
+            "rack_digest_before, rack_digest_after, rack_totals_digest, reason, proof_digest, recorded_ts) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                decision.rule_version, decision.watermark_ts, decision.mode.value,
+                decision.cells_before, decision.cells_after,
+                json.dumps(list(decision.shards_retained)), json.dumps(list(decision.shards_compacted)),
+                json.dumps(list(decision.compacted_shards_total)),
+                decision.zone_digest_before, decision.zone_digest_after,
+                decision.rack_digest_before, decision.rack_digest_after,
+                decision.rack_totals_digest,
+                decision.reason, decision.proof_digest, int(time.time()),
+            ),
+        )
+
+    @staticmethod
     def _row_to_rule(r: sqlite3.Row) -> CuringCurveRule:
         return CuringCurveRule(
             rule_version=int(r["rule_version"]), stage_name=str(r["stage_name"]),
@@ -232,6 +318,7 @@ class CuringCheckpointWalStore:
         self, batch_key: str, expected_lock_version: int, watermark_ts: int,
         reduction_state: ZoneReductionState, damper_state: DamperControlState,
         active_samples: int, masked_samples: int, quarantined_shards: Tuple[str, ...],
+        retention_decision: RetentionDecision | None = None,
     ) -> BatchCommitReceipt:
         with self._immediate_tx() as cur:
             existing = cur.execute("SELECT * FROM cure_batches WHERE batch_key = ?", (batch_key,)).fetchone()
@@ -258,6 +345,8 @@ class CuringCheckpointWalStore:
                 "INSERT INTO cure_batches VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', ?)",
                 (batch_key, cur_rv, resolved_wm, active_samples, masked_samples, json.dumps(list(quarantined_shards)), reduction_state.canonical_digest, int(time.time())),
             )
+            if retention_decision is not None:
+                self._insert_retention(cur, retention_decision)
             return BatchCommitReceipt(
                 batch_key=batch_key, rule_version=cur_rv, lock_version=next_lock,
                 checkpoint_digest=reduction_state.canonical_digest, replayed=False,
@@ -311,6 +400,7 @@ class CuringCheckpointWalStore:
             b_rows = self._conn.execute("SELECT * FROM cure_batches ORDER BY committed_ts DESC, batch_key DESC LIMIT ?", (safe_limit,)).fetchall()
             r_rows = self._conn.execute("SELECT * FROM retraction_log ORDER BY retraction_id DESC LIMIT ?", (safe_limit,)).fetchall()
             rule_rows = self._conn.execute("SELECT rule_version, stage_name, target_dry_c, target_wet_c, target_loss_rate, is_active, lock_version FROM barn_rules ORDER BY rule_version ASC").fetchall()
+            ret_rows = self._conn.execute("SELECT * FROM retention_log ORDER BY decision_id DESC LIMIT ?", (safe_limit,)).fetchall()
             batches: List[dict] = [
                 {"batch_key": str(r["batch_key"]), "rule_version": int(r["rule_version"]), "watermark_ts": int(r["watermark_ts"]),
                  "active_samples": int(r["active_samples"]), "masked_samples": int(r["masked_samples"]),
@@ -327,8 +417,27 @@ class CuringCheckpointWalStore:
                  "target_wet_c": float(r["target_wet_c"]), "target_loss_rate": float(r["target_loss_rate"]), "is_active": bool(r["is_active"]), "lock_version": int(r["lock_version"])}
                 for r in rule_rows
             ]
+            retention: List[dict] = [
+                {
+                    "decision_id": int(r["decision_id"]), "rule_version": int(r["rule_version"]),
+                    "watermark_ts": int(r["watermark_ts"]), "mode": str(r["mode"]),
+                    "cells_before": int(r["cells_before"]), "cells_after": int(r["cells_after"]),
+                    "shards_retained": json.loads(str(r["shards_retained_json"])),
+                    "shards_compacted": json.loads(str(r["shards_compacted_json"])),
+                    "compacted_shards_total": json.loads(str(r["compacted_shards_total_json"])),
+                    "zone_digest_before": str(r["zone_digest_before"]),
+                    "zone_digest_after": str(r["zone_digest_after"]),
+                    "rack_digest_before": str(r["rack_digest_before"]),
+                    "rack_digest_after": str(r["rack_digest_after"]),
+                    "rack_totals_digest": str(r["rack_totals_digest"]),
+                    "reason": str(r["reason"]), "proof_digest": str(r["proof_digest"]),
+                    "recorded_ts": int(r["recorded_ts"]),
+                }
+                for r in ret_rows
+            ]
             return AuditSnapshot(
                 active_rule_version=ckpt.rule.rule_version, active_lock_version=ckpt.lock_version,
                 journal_mode=self._journal_mode, recent_batches=tuple(batches),
                 recent_retractions=tuple(retractions), registered_rules=tuple(rules),
+                recent_retention=tuple(retention),
             )

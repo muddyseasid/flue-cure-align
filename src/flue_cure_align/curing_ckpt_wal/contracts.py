@@ -6,7 +6,10 @@ from dataclasses import dataclass, field
 from typing import Tuple
 
 from flue_cure_align.damper_grad_step.contracts import DamperControlState
-from flue_cure_align.flue_zone_reduce.contracts import ZoneReductionState
+from flue_cure_align.flue_zone_reduce.contracts import (
+    RetentionMode,
+    ZoneReductionState,
+)
 from flue_cure_align.scald_drift_gate.contracts import CuringCurveRule
 
 
@@ -57,8 +60,29 @@ class RetractionReceipt:
 
 
 @dataclass(frozen=True)
+class RetentionRecord:
+    """Persisted retention adjudication receipt with its proof digest."""
+
+    decision_id: int
+    rule_version: int
+    watermark_ts: int
+    mode: RetentionMode
+    cells_before: int
+    cells_after: int
+    shards_retained: Tuple[str, ...]
+    shards_compacted: Tuple[str, ...]
+    zone_digest_before: str
+    zone_digest_after: str
+    rack_digest_before: str
+    rack_digest_after: str
+    reason: str
+    proof_digest: str
+    recorded_ts: int
+
+
+@dataclass(frozen=True)
 class AuditSnapshot:
-    """Bounded audit view over committed batches, retractions, and registered rules."""
+    """Bounded audit view over committed batches, retractions, retention, and rules."""
 
     active_rule_version: int
     active_lock_version: int
@@ -66,3 +90,4 @@ class AuditSnapshot:
     recent_batches: Tuple[dict, ...]
     recent_retractions: Tuple[dict, ...]
     registered_rules: Tuple[dict, ...]
+    recent_retention: Tuple[dict, ...] = field(default_factory=tuple)

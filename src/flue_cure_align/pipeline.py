@@ -9,7 +9,11 @@ from flue_cure_align.barn_rack_intake import BarnRackIntakeService, IntakePolicy
 from flue_cure_align.cure_parity_probe import CureParityProbeService, generate_synthetic_curing_samples
 from flue_cure_align.curing_ckpt_wal import CuringCheckpointWalStore
 from flue_cure_align.damper_grad_step import DamperGradStepService
-from flue_cure_align.flue_zone_reduce import FlueZoneReduceService
+from flue_cure_align.flue_zone_reduce import (
+    FlueZoneReduceService,
+    RetentionMode,
+    RetentionPolicy,
+)
 from flue_cure_align.leaf_moisture_scale import LeafMoistureScaleService
 from flue_cure_align.scald_drift_gate import CuringCurveRule, ScaldDriftGateService
 
@@ -17,7 +21,11 @@ from flue_cure_align.scald_drift_gate import CuringCurveRule, ScaldDriftGateServ
 class FlueCurePipeline:
     """Coordinates intake, scaling, fixed-point reduction, drift gating, damper stepping, and WAL."""
 
-    def __init__(self, db_path: str = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: str = ":memory:",
+        retention_policy: RetentionPolicy | None = None,
+    ) -> None:
         self._store = CuringCheckpointWalStore(db_path=db_path)
         self._intake = BarnRackIntakeService()
         self._scaler = LeafMoistureScaleService()
@@ -25,6 +33,7 @@ class FlueCurePipeline:
         self._drift = ScaldDriftGateService()
         self._damper = DamperGradStepService()
         self._probe = CureParityProbeService()
+        self._retention_policy = retention_policy
 
     def close(self) -> None:
         self._store.close()
@@ -56,14 +65,20 @@ class FlueCurePipeline:
             step_out = self._damper.apply_step(ckpt.damper_state, grad_acc, drift_report=drift_report)
             next_damper, step_applied, effective_lr = step_out.new_state, step_out.applied_step, step_out.effective_lr
 
+        committed_red, retention = self._reducer.adjudicate_retention(
+            merged_red, effective_wm, self._retention_policy
+        )
+
         receipt = self._store.commit_batch_checkpoint(
             batch_key=batch_key, expected_lock_version=lock_ver, watermark_ts=effective_wm,
-            reduction_state=merged_red, damper_state=next_damper,
+            reduction_state=committed_red, damper_state=next_damper,
             active_samples=intake_res.summary.active_count, masked_samples=intake_res.summary.masked_count,
             quarantined_shards=drift_report.quarantined_shards,
+            retention_decision=retention if retention.mode is RetentionMode.COMPACTED else None,
         )
         latest = self._store.load_active_checkpoint()
         summaries = self._reducer.summarize_zones(latest.reduction_state)
+        rack_summaries = self._reducer.summarize_racks(latest.reduction_state)
         return {
             "batch_key": receipt.batch_key, "replayed": receipt.replayed,
             "rule_version": receipt.rule_version, "lock_version": receipt.lock_version,
@@ -75,6 +90,8 @@ class FlueCurePipeline:
             "step_applied": step_applied, "effective_lr": round(effective_lr, 6),
             "damper_state": asdict(latest.damper_state),
             "zones": {z: asdict(summaries[z]) for z in sorted(summaries)},
+            "racks": {r: asdict(rack_summaries[r]) for r in sorted(rack_summaries)},
+            "retention": asdict(retention),
         }
 
     def retract_shard(self, shard_id: str, reason: str = "late_shard_retraction", expected_lock_version: int | None = None) -> Dict[str, Any]:
@@ -88,10 +105,12 @@ class FlueCurePipeline:
             damper_state=ckpt.damper_state, quarantined_shards=drift_report.quarantined_shards, reason=reason,
         )
         summaries = self._reducer.summarize_zones(updated_red)
+        rack_summaries = self._reducer.summarize_racks(updated_red)
         return {
             "shard_id": receipt.shard_id, "rule_version": receipt.rule_version, "lock_version": receipt.lock_version,
             "previous_digest": receipt.previous_digest, "new_digest": receipt.new_digest,
             "reason": receipt.reason, "zones": {z: asdict(summaries[z]) for z in sorted(summaries)},
+            "racks": {r: asdict(rack_summaries[r]) for r in sorted(rack_summaries)},
         }
 
     def register_rule(self, rule: CuringCurveRule, activate: bool = True) -> Dict[str, Any]:
@@ -113,12 +132,15 @@ class FlueCurePipeline:
     def get_state(self) -> Dict[str, Any]:
         ckpt = self._store.load_active_checkpoint()
         summaries = self._reducer.summarize_zones(ckpt.reduction_state)
+        rack_summaries = self._reducer.summarize_racks(ckpt.reduction_state)
         return {
             "active_rule_version": ckpt.rule.rule_version, "stage_name": ckpt.rule.stage_name,
             "lock_version": ckpt.lock_version, "watermark_ts": ckpt.watermark_ts,
             "checkpoint_digest": ckpt.canonical_digest, "quarantined_shards": list(ckpt.quarantined_shards),
             "retracted_shards": list(ckpt.reduction_state.retracted_shards),
+            "rack_canonical_digest": ckpt.reduction_state.rack_canonical_digest,
             "damper_state": asdict(ckpt.damper_state), "zones": {z: asdict(summaries[z]) for z in sorted(summaries)},
+            "racks": {r: asdict(rack_summaries[r]) for r in sorted(rack_summaries)},
         }
 
     def get_audit(self, limit: int = 30) -> Dict[str, Any]:
@@ -127,6 +149,7 @@ class FlueCurePipeline:
             "active_rule_version": snap.active_rule_version, "active_lock_version": snap.active_lock_version,
             "journal_mode": snap.journal_mode, "recent_batches": list(snap.recent_batches),
             "recent_retractions": list(snap.recent_retractions), "registered_rules": list(snap.registered_rules),
+            "recent_retention": list(snap.recent_retention),
         }
 
     def run_demo_scenario(self, base_ts: int = 1700000000) -> Dict[str, Any]:
@@ -139,7 +162,9 @@ class FlueCurePipeline:
             "checkpoint_digest": batch_out["checkpoint_digest"], "active_samples": batch_out["intake"]["active_count"],
             "masked_samples": batch_out["intake"]["masked_count"], "future_fenced_samples": batch_out["intake"]["future_fenced_count"],
             "quarantined_shards": batch_out["quarantined_shards"], "parity_passed": parity.passed,
-            "parity_max_abs_delta": parity.max_abs_delta, "damper_state": batch_out["damper_state"], "zones": batch_out["zones"],
+            "parity_max_abs_delta": parity.max_abs_delta, "damper_state": batch_out["damper_state"],
+            "zones": batch_out["zones"], "racks": batch_out["racks"],
+            "retention": batch_out["retention"],
         }
 
     def run_parity_and_faults(self, samples: Sequence[RackSample] | None = None) -> Dict[str, Any]:

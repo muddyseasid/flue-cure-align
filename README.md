@@ -34,7 +34,7 @@ The codebase is organized as a strict directed acyclic graph (DAG) of seven inde
 
 1. `barn_rack_intake`: Rack probe intake validation, empty-rack/padding/faulty-probe masking, causal watermark fencing (preventing future-window leakage), canonical deterministic ordering, and bounded streaming chunk iteration.
 2. `leaf_moisture_scale`: Exact integer-scaled shifted-center moment accumulation protecting against large-offset precision loss, zero-variance/empty-bucket guards, and strict masked-row zero-contribution isolation.
-3. `flue_zone_reduce`: Upper/middle/lower curing-zone micro-batch and shard reduction using `10**9` fixed-point integer arithmetic so single-record, micro-batch, full-batch, shuffled, and sharded paths produce identical digests and support exact late-shard retraction.
+3. `flue_zone_reduce`: Upper/middle/lower curing-zone micro-batch and shard reduction using `10**9` fixed-point integer arithmetic so single-record, micro-batch, full-batch, shuffled, and sharded paths produce identical digests and support exact late-shard retraction. Also maintains exact per-rack partition cells (`rack_canonical_digest`) for isolated per-rack dehydration summaries, and adjudicates a retention boundary that compacts old shard detail into per-rack totals with byte-identical results and proof-bearing receipts.
 4. `scald_drift_gate`: Scald and green-lock thermal risk classification, overflow/underflow-safe shifted-max trust weighting, and outlier shard downweighting or quarantine.
 5. `damper_grad_step`: Exact fixed-point micro-batch gradient accumulation for intake damper, exhaust damper, and fan frequency offset with L2 norm clipping, step-decayed learning rate, actuator bounds clamping, and rule-version generational isolation.
 6. `curing_ckpt_wal`: Thread-safe SQLite WAL persistence (`barn_rules`, `cure_batches`, `zone_checkpoints`, `retraction_log`) with `BEGIN IMMEDIATE` optimistic locking, idempotent batch key deduplication, late-shard retraction recording, and version rollback that isolates stale accumulators.
@@ -49,10 +49,10 @@ Top-level orchestration lives in `pipeline.py`, `cli.py`, and `http_api.py`, pro
 | `GET` | `/healthz` | Service liveness, active rule version, and current lock version |
 | `GET` | `/routes` | JSON catalog of registered endpoints |
 | `POST` | `/api/v1/curing/batches` | Ingest, align, drift-gate, step dampers, and commit a curing batch |
-| `GET` | `/api/v1/curing/state` | Inspect active rule version, zone metrics, damper targets, and checkpoint digest |
-| `GET` | `/api/v1/curing/audit` | Query bounded recent committed batches, shard retractions, and rule versions |
+| `GET` | `/api/v1/curing/state` | Inspect active rule version, zone metrics, per-rack metrics, damper targets, and checkpoint digest |
+| `GET` | `/api/v1/curing/audit` | Query bounded recent committed batches, shard retractions, retention receipts, and rule versions |
 | `POST` | `/api/v1/curing/rollback` | Register/activate a curing rule version or roll back while isolating stale accumulators |
-| `POST` | `/api/v1/curing/retract` | Retract a late or corrupted shard from the active zone checkpoint |
+| `POST` | `/api/v1/curing/retract` | Retract a late or corrupted shard from the active zone checkpoint (`409 retraction_unavailable` if its detail was archived by retention) |
 
 ## Planned Phase-2 Evolution Hooks
 

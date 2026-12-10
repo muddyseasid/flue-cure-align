@@ -5,6 +5,7 @@ from flue_cure_align.curing_ckpt_wal.contracts import (
     AuditSnapshot,
     BatchCommitReceipt,
     OptimisticLockConflictError,
+    RetentionRecord,
     RetractionReceipt,
     RuleNotFoundError,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "BatchCommitReceipt",
     "CuringCheckpointWalStore",
     "OptimisticLockConflictError",
+    "RetentionRecord",
     "RetractionReceipt",
     "RuleNotFoundError",
     "default_curing_rule",
