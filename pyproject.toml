@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flue-cure-align"
+version = "1.0.0"
+description = "Tobacco flue-curing micro-batch alignment, shifted-center scaling, and WAL checkpoint engine"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
